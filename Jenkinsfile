@@ -4,7 +4,8 @@
 //   Source             commit summary
 //   SonarQube scan     analyse the code with the in-cluster SonarQube
 //   Issue gate         count unresolved BLOCKER / CRITICAL / MAJOR issues
-//   Hadoop line count  runs only when the gate found none
+//   Hadoop line count  runs only when the gate found none: counts the lines of every file
+//                      with MapReduce on the Hadoop cluster (a second GKE cluster)
 //
 // The issues already present in the original code were accepted as a baseline when
 // SonarQube was set up, so the gate only reacts to issues introduced afterwards.
@@ -114,6 +115,10 @@ pipeline {
 
                     if (result.total == 0) {
                         echo 'Gate passed: no unresolved BLOCKER / CRITICAL / MAJOR issues.'
+                        // Hand the files that passed the gate to the Hadoop stage, which runs in
+                        // another pod: a fresh checkout there could pick up a newer, unscanned commit.
+                        sh 'git archive --format=tar -o repo.tar HEAD'
+                        stash name: 'source', includes: 'repo.tar'
                     } else {
                         echo "Gate failed: ${result.total} unresolved BLOCKER / CRITICAL / MAJOR issues" +
                              (result.total > result.issues.size() ? " (first ${result.issues.size()} shown)" : '') + ':'
@@ -128,10 +133,52 @@ pipeline {
         }
 
         stage('Hadoop line count') {
-            when { environment name: 'BLOCKING_ISSUES', value: '0' }
+            when {
+                environment name: 'BLOCKING_ISSUES', value: '0'
+                beforeAgent true
+            }
+            // A separate pod that runs as hadoop-submitter: Workload Identity maps this Kubernetes
+            // service account to a Google service account, and RBAC on the Hadoop cluster lets
+            // that account exec into the Hadoop master and nothing else. The pod that scans the
+            // code never holds this identity.
+            agent {
+                kubernetes {
+                    yaml '''
+                        apiVersion: v1
+                        kind: Pod
+                        metadata:
+                          labels:
+                            app: mayavi-ci-hadoop
+                        spec:
+                          serviceAccountName: hadoop-submitter
+                          containers:
+                            # The full image (not -slim/-stable): it ships kubectl and
+                            # gke-gcloud-auth-plugin. About 900 MB, pulled once per node.
+                            - name: gcloud
+                              image: google/cloud-sdk:595.0.0
+                              command: [cat]
+                              tty: true
+                    '''
+                }
+            }
+            options { skipDefaultCheckout() }
             steps {
-                // Stage 7 of the lab submits the MapReduce job to the Hadoop cluster here.
-                echo 'Gate passed: the Hadoop line-count job would run now.'
+                unstash 'source'
+                container('gcloud') {
+                    // HADOOP_CLUSTER and HADOOP_CLUSTER_LOCATION are set globally by the Jenkins
+                    // configuration; gcloud takes the project and credentials from the GKE metadata server.
+                    // run.sh (deployed with the Hadoop cluster) uploads the files to HDFS, runs the
+                    // MapReduce job and prints one "file": count line per file.
+                    sh '''
+                        gcloud container clusters get-credentials "$HADOOP_CLUSTER" --location "$HADOOP_CLUSTER_LOCATION" --quiet
+                        kubectl -n hadoop exec -i hadoop-master-0 -c namenode -- /opt/linecount/run.sh < repo.tar > linecount.txt
+                    '''
+                }
+                sh '''
+                    cat linecount.txt
+                    echo "Counted $(wc -l < linecount.txt) files; the result is archived with this build as linecount.txt."
+                '''
+                archiveArtifacts artifacts: 'linecount.txt', fingerprint: true
             }
         }
     }
